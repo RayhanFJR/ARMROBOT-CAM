@@ -5,12 +5,14 @@ Tracking benda ORANYE -> koordinat X,Y (mm) di bidang board ChArUco.
   2. Letakkan board RATA di bidang kerja end effector, kamera diam.
   3. python orange_tracker_charuco1.py --source 3
   4. Tekan 'b' (board harus terlihat) -> pose board disimpan ke pose.npz.
-     Setelah itu board boleh diambil, ASAL kamera TIDAK bergeser.
-  5. Taruh objek oranye, tekan 'g' -> posisi (median 15 frame) disimpan ke target.json
+     Setelah itu muncul slider Adjust X / Y untuk geser-geser origin pose.
+     Board boleh diambil, ASAL kamera TIDAK bergeser.
+  5. Tekan 'b' lagi untuk simpan pose yang sudah di-adjust.
+  6. Taruh objek oranye, tekan 'g' -> posisi (median 15 frame) disimpan ke target.json
      lalu dipakai: python run_experiment.py --goal-tracker target.json
 
-Tombol: b = set pose board (rata-rata 30 frame), g = simpan target.json,
-        r = rekam CSV, q = keluar
+Tombol: b = set/simpan pose board, g = simpan target.json,
+        n = reset adjustment ke 0, r = rekam CSV, q = keluar
 
 Yang dilacak adalah blob oranye TERBESAR di gambar; posisinya = titik tengah blob.
 Slider H min/H max/S min/V min untuk menyetel warna oranye sesuai pencahayaan
@@ -144,6 +146,8 @@ def main():
     recording, fh, writer, t0 = False, None, None, time.time()
     hist = deque(maxlen=HIST_LEN)       # posisi (X,Y) mm terakhir
     msg, msg_until = "", 0.0            # pesan sementara di layar
+    adjusting = False                   # mode adjust aktif setelah pose ChArUco
+    rvec_base = tvec_base = None        # pose asli dari ChArUco (sebelum adjust)
 
     win = "Orange tracker (ChArUco)"
     cv2.namedWindow(win)
@@ -151,6 +155,15 @@ def main():
     cv2.createTrackbar("H max", win, 25, 179, lambda v: None)
     cv2.createTrackbar("S min", win, 120, 255, lambda v: None)
     cv2.createTrackbar("V min", win, 120, 255, lambda v: None)
+
+    # --- kalau pose sudah ada (dari file), langsung aktifkan mode adjust ---
+    if rvec is not None and not a.manual_pose:
+        rvec_base = rvec.copy()
+        tvec_base = tvec.copy()
+        adjusting = True
+        cv2.createTrackbar("Adjust X", win, 200, 400, lambda v: None)  # 200 = 0 mm
+        cv2.createTrackbar("Adjust Y", win, 200, 400, lambda v: None)  # 200 = 0 mm
+        print("Mode ADJUST aktif: geser slider Adjust X/Y, tekan 'b' untuk simpan, 'n' reset.")
 
     # --- trackbar manual pose (hanya muncul kalau --manual-pose) ---
     if a.manual_pose:
@@ -193,9 +206,28 @@ def main():
             if len(samples) >= n_collect:
                 rvec = np.mean([s[0] for s in samples], axis=0).reshape(3, 1)
                 tvec = np.mean([s[1] for s in samples], axis=0).reshape(3, 1)
+                # simpan pose asli dan masuk mode adjust
+                rvec_base = rvec.copy()
+                tvec_base = tvec.copy()
                 np.savez(a.pose, rvec=rvec, tvec=tvec)
                 collecting = False
+                adjusting = True
+                # buat slider adjust kalau belum ada
+                cv2.createTrackbar("Adjust X", win, 200, 400, lambda v: None)  # 200 = 0 mm
+                cv2.createTrackbar("Adjust Y", win, 200, 400, lambda v: None)  # 200 = 0 mm
                 print("Pose board tersimpan ->", a.pose)
+                print("Mode ADJUST aktif: geser slider Adjust X/Y, tekan 'b' untuk simpan, 'n' reset.")
+
+        # --- mode adjust: geser origin pose dari slider ---
+        if adjusting and tvec_base is not None and not a.manual_pose:
+            adj_x = cv2.getTrackbarPos("Adjust X", win) - 200  # mm offset
+            adj_y = cv2.getTrackbarPos("Adjust Y", win) - 200  # mm offset
+            R_base, _ = cv2.Rodrigues(rvec_base)
+            # geser origin di frame board, konversi ke frame kamera
+            shift_board = np.array([adj_x, adj_y, 0.0], dtype=np.float64)
+            shift_cam = R_base @ shift_board
+            tvec = tvec_base + shift_cam.reshape(3, 1)
+            rvec = rvec_base.copy()
 
         # --- deteksi oranye ---
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2HSV)
@@ -221,6 +253,10 @@ def main():
             if a.manual_pose:
                 lines.append("Pose: X=%.0f Y=%.0f Depth=%.0f mm" %
                              (tvec[0, 0], tvec[1, 0], tvec[2, 0]))
+            if adjusting and not a.manual_pose:
+                adj_x = cv2.getTrackbarPos("Adjust X", win) - 200
+                adj_y = cv2.getTrackbarPos("Adjust Y", win) - 200
+                lines.append("Adjust: dX=%+.0f dY=%+.0f mm  (b=simpan, n=reset)" % (adj_x, adj_y))
             if blob:
                 pos = pixel_to_board(blob, K, dist, R, t, a.plane_z)
                 lines.append("Oranye: X=%.2f  Y=%.2f mm" % pos)
@@ -268,9 +304,30 @@ def main():
                 print("Pose manual tersimpan ->", a.pose,
                       "| origin_x=%.0f origin_y=%.0f depth=%.0f mm" %
                       (tvec[0, 0], tvec[1, 0], tvec[2, 0]))
+            elif adjusting and rvec is not None:
+                # Simpan pose yang sudah di-adjust
+                np.savez(a.pose, rvec=rvec, tvec=tvec)
+                # update base supaya adjust berikutnya dari posisi baru
+                rvec_base = rvec.copy()
+                tvec_base = tvec.copy()
+                cv2.setTrackbarPos("Adjust X", win, 200)
+                cv2.setTrackbarPos("Adjust Y", win, 200)
+                adj_x = cv2.getTrackbarPos("Adjust X", win) - 200
+                adj_y = cv2.getTrackbarPos("Adjust Y", win) - 200
+                msg = "Pose adjusted tersimpan!"
+                msg_until = time.time() + 2.0
+                print("Pose adjusted tersimpan ->", a.pose)
             else:
                 samples.clear()
                 collecting = True
+        elif key == ord("n"):
+            # Reset adjustment slider ke 0
+            if adjusting and not a.manual_pose:
+                cv2.setTrackbarPos("Adjust X", win, 200)
+                cv2.setTrackbarPos("Adjust Y", win, 200)
+                msg = "Adjustment di-reset"
+                msg_until = time.time() + 1.5
+                print("Adjustment di-reset ke 0")
         elif key == ord("g"):
             if rvec is None:
                 print("Set pose board dulu (tekan 'b').")
